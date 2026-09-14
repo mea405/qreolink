@@ -19,20 +19,39 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
 
 private:
+    enum class PendingPlay {
+        None,
+        Sub,
+        Main
+    };
+
     struct Tile {
         QWidget* container = nullptr;
+        QWidget* videoHost = nullptr;
         QLabel* title = nullptr;
         QLabel* status = nullptr;
         MpvWidget* player = nullptr;
+        MpvWidget* mainPlayer = nullptr;
         QPushButton* toggleButton = nullptr;
         QPushButton* audioButton = nullptr;
         QPushButton* rebootButton = nullptr;
+        bool showingMain = false;
+        PendingPlay pendingPlay = PendingPlay::None;
     };
 
     QVector<CameraConfig> loadCameras();
     void saveCameras(const QVector<CameraConfig>& cameras);
     void buildUi();
     void updateLayoutAndStreams();
+    void applyGridStretch();
+    void startStreamsForCurrentLayout();
+    void startExclusiveSub(int cameraIndex, int epoch);
+    void startExclusiveMain(int cameraIndex, int epoch);
+    void onCameraSessionReleased(int cameraIndex);
+    void ensureMainPlayer(int cameraIndex);
+    void raiseSubSurface(int cameraIndex);
+    void raiseMainSurface(int cameraIndex);
+    void stopMainPlayer(int cameraIndex);
     void toggleSingleView(int cameraIndex);
     void singleViewArrowNavigate(int qtKey);
     void openSettingsDialog();
@@ -47,4 +66,5 @@ private:
     QWidget* central_ = nullptr;
     QGridLayout* grid_ = nullptr;
     int singleIndex_ = -1;
+    int layoutEpoch_ = 0;
 };

@@ -13,9 +13,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QPushButton>
 #include <QShortcut>
 #include <QSettings>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -148,11 +150,17 @@ void MainWindow::buildUi()
         header->addWidget(tile.rebootButton);
         header->addWidget(tile.toggleButton);
 
-        tile.player = new MpvWidget(tile.container);
+        tile.videoHost = new QWidget(tile.container);
+        tile.videoHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        auto* overlay = new QGridLayout(tile.videoHost);
+        overlay->setContentsMargins(0, 0, 0, 0);
+        overlay->setSpacing(0);
+        tile.player = new MpvWidget(tile.videoHost);
+        overlay->addWidget(tile.player, 0, 0);
         tile.status = new QLabel(QStringLiteral("Idle"), tile.container);
         tile.status->setStyleSheet(QStringLiteral("color: #b0b0b0;"));
         layout->addLayout(header);
-        layout->addWidget(tile.player, 1);
+        layout->addWidget(tile.videoHost, 1);
         layout->addWidget(tile.status);
 
         connect(tile.toggleButton, &QPushButton::clicked, this, [this, i]() {
@@ -162,10 +170,12 @@ void MainWindow::buildUi()
             rebootCamera(i);
         });
         connect(tile.audioButton, &QPushButton::toggled, this, [this, i](bool on) {
-            if (singleIndex_ != i || i < 0 || i >= tiles_.size() || tiles_[i].player == nullptr) {
+            if (singleIndex_ != i || i < 0 || i >= tiles_.size()) {
                 return;
             }
-            tiles_[i].player->setAudioEnabled(on);
+            if (tiles_[i].mainPlayer != nullptr) {
+                tiles_[i].mainPlayer->setAudioEnabled(on);
+            }
         });
         connect(tile.player, &MpvWidget::statusChanged, this, [this, i](const QString& status) {
             if (i >= 0 && i < tiles_.size() && tiles_[i].status != nullptr) {
@@ -179,9 +189,15 @@ void MainWindow::buildUi()
             singleIndex_ = i;
             updateLayoutAndStreams();
         });
+        connect(tile.player, &MpvWidget::teardownFinished, this, [this, i]() {
+            onCameraSessionReleased(i);
+        }, Qt::QueuedConnection);
 
+        tile.container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        grid_->addWidget(tile.container, i / 2, i % 2);
         tiles_.push_back(tile);
     }
+    applyGridStretch();
 }
 
 void MainWindow::toggleSingleView(int cameraIndex)
@@ -355,17 +371,29 @@ void MainWindow::openSettingsDialog()
     updateLayoutAndStreams();
 }
 
+void MainWindow::applyGridStretch()
+{
+    if (singleIndex_ < 0) {
+        grid_->setRowStretch(0, 1);
+        grid_->setRowStretch(1, 1);
+        grid_->setColumnStretch(0, 1);
+        grid_->setColumnStretch(1, 1);
+        return;
+    }
+    const int row = singleIndex_ / 2;
+    const int col = singleIndex_ % 2;
+    grid_->setRowStretch(0, row == 0 ? 1 : 0);
+    grid_->setRowStretch(1, row == 1 ? 1 : 0);
+    grid_->setColumnStretch(0, col == 0 ? 1 : 0);
+    grid_->setColumnStretch(1, col == 1 ? 1 : 0);
+}
+
 void MainWindow::updateLayoutAndStreams()
 {
-    while (QLayoutItem* item = grid_->takeAt(0)) {
-        item->widget();
-        delete item;
-    }
+    ++layoutEpoch_;
 
     if (singleIndex_ < 0) {
         for (int i = 0; i < tiles_.size(); ++i) {
-            const int row = i / 2;
-            const int col = i % 2;
             tiles_[i].container->setVisible(true);
             tiles_[i].toggleButton->setText(QStringLiteral("Single"));
             if (tiles_[i].audioButton != nullptr) {
@@ -374,35 +402,239 @@ void MainWindow::updateLayoutAndStreams()
                 tiles_[i].audioButton->setVisible(false);
                 tiles_[i].audioButton->blockSignals(false);
             }
-            grid_->addWidget(tiles_[i].container, row, col);
-            tiles_[i].player->setAudioEnabled(false);
-            tiles_[i].player->play(cameras_[i].streamUrl(StreamType::Sub));
+        }
+    } else {
+        for (int i = 0; i < tiles_.size(); ++i) {
+            const bool selected = (i == singleIndex_);
+            tiles_[i].container->setVisible(selected);
+            tiles_[i].toggleButton->setText(
+                selected ? QStringLiteral("Back to Grid") : QStringLiteral("Single"));
+            if (tiles_[i].audioButton != nullptr) {
+                if (!selected) {
+                    tiles_[i].audioButton->blockSignals(true);
+                    tiles_[i].audioButton->setChecked(false);
+                    tiles_[i].audioButton->blockSignals(false);
+                }
+                tiles_[i].audioButton->setVisible(selected);
+            }
+        }
+    }
+    applyGridStretch();
+
+    const int epoch = layoutEpoch_;
+    QMetaObject::invokeMethod(
+        this,
+        [this, epoch]() {
+            if (epoch != layoutEpoch_) {
+                return;
+            }
+            startStreamsForCurrentLayout();
+        },
+        Qt::QueuedConnection);
+}
+
+void MainWindow::ensureMainPlayer(int cameraIndex)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size()) {
+        return;
+    }
+    auto& tile = tiles_[cameraIndex];
+    if (tile.mainPlayer != nullptr || tile.videoHost == nullptr) {
+        return;
+    }
+
+    auto* overlay = qobject_cast<QGridLayout*>(tile.videoHost->layout());
+    if (overlay == nullptr) {
+        return;
+    }
+
+    tile.mainPlayer = new MpvWidget(tile.videoHost);
+    overlay->addWidget(tile.mainPlayer, 0, 0);
+    tile.mainPlayer->lower();
+
+    connect(tile.mainPlayer, &MpvWidget::statusChanged, this, [this, cameraIndex](const QString& status) {
+        if (cameraIndex < 0 || cameraIndex >= tiles_.size()) {
+            return;
+        }
+        if (singleIndex_ == cameraIndex && tiles_[cameraIndex].showingMain
+            && tiles_[cameraIndex].status != nullptr) {
+            tiles_[cameraIndex].status->setText(status);
+        }
+    });
+    connect(tile.mainPlayer, &MpvWidget::playbackReady, this, [this, cameraIndex]() {
+        if (singleIndex_ == cameraIndex) {
+            raiseMainSurface(cameraIndex);
+        }
+    });
+    connect(tile.mainPlayer, &MpvWidget::playbackUnusable, this, [this, cameraIndex]() {
+        if (singleIndex_ != cameraIndex) {
+            return;
+        }
+        raiseSubSurface(cameraIndex);
+        startExclusiveSub(cameraIndex, layoutEpoch_);
+        if (cameraIndex < tiles_.size() && tiles_[cameraIndex].status != nullptr) {
+            tiles_[cameraIndex].status->setText(QStringLiteral("Main stream unusable, keeping sub"));
+        }
+    });
+    connect(tile.mainPlayer, &MpvWidget::teardownFinished, this, [this, cameraIndex]() {
+        onCameraSessionReleased(cameraIndex);
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::raiseSubSurface(int cameraIndex)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size()) {
+        return;
+    }
+    auto& tile = tiles_[cameraIndex];
+    tile.showingMain = false;
+    if (tile.player != nullptr) {
+        tile.player->raise();
+    }
+    if (tile.mainPlayer != nullptr) {
+        tile.mainPlayer->lower();
+    }
+}
+
+void MainWindow::raiseMainSurface(int cameraIndex)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size() || singleIndex_ != cameraIndex) {
+        return;
+    }
+    auto& tile = tiles_[cameraIndex];
+    if (tile.mainPlayer == nullptr) {
+        return;
+    }
+    tile.showingMain = true;
+    tile.mainPlayer->raise();
+}
+
+void MainWindow::stopMainPlayer(int cameraIndex)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size()) {
+        return;
+    }
+    auto& tile = tiles_[cameraIndex];
+    tile.showingMain = false;
+    if (tile.player != nullptr) {
+        tile.player->raise();
+    }
+    if (tile.mainPlayer != nullptr) {
+        tile.mainPlayer->stop();
+        tile.mainPlayer->lower();
+        // Do not hide(): QOpenGLWidget hide/show recreates the GL context and
+        // used to re-enter initializeGL on a still-live mpv_handle.
+    }
+}
+
+void MainWindow::startExclusiveSub(int cameraIndex, int epoch)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size() || cameraIndex >= cameras_.size()) {
+        return;
+    }
+
+    const QString url = cameras_[cameraIndex].streamUrl(StreamType::Sub);
+    auto playSub = [this, cameraIndex, epoch, url]() {
+        if (epoch != layoutEpoch_ || cameraIndex < 0 || cameraIndex >= tiles_.size()) {
+            return;
+        }
+        tiles_[cameraIndex].player->setAudioEnabled(false);
+        tiles_[cameraIndex].player->play(url);
+    };
+
+    auto& tile = tiles_[cameraIndex];
+    if (tile.mainPlayer != nullptr && tile.mainPlayer->hasLiveSession()) {
+        tile.pendingPlay = PendingPlay::Sub;
+        stopMainPlayer(cameraIndex);
+        return;
+    }
+    tile.pendingPlay = PendingPlay::None;
+    raiseSubSurface(cameraIndex);
+    playSub();
+}
+
+void MainWindow::startExclusiveMain(int cameraIndex, int epoch)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size() || cameraIndex >= cameras_.size()) {
+        return;
+    }
+
+    ensureMainPlayer(cameraIndex);
+    auto& tile = tiles_[cameraIndex];
+    if (tile.mainPlayer == nullptr) {
+        return;
+    }
+
+    const QString url = cameras_[cameraIndex].streamUrl(StreamType::Main);
+    auto playMain = [this, cameraIndex, epoch, url]() {
+        if (epoch != layoutEpoch_ || singleIndex_ != cameraIndex || cameraIndex >= tiles_.size()) {
+            return;
+        }
+        auto& current = tiles_[cameraIndex];
+        if (current.mainPlayer == nullptr) {
+            return;
+        }
+        raiseSubSurface(cameraIndex);
+        current.mainPlayer->lower();
+        current.player->raise();
+        current.mainPlayer->setAudioEnabled(
+            current.audioButton != nullptr && current.audioButton->isChecked());
+        current.mainPlayer->play(url, MpvWidget::StartupHold::UntilCleanFrame);
+        current.mainPlayer->update();
+    };
+
+    if (tile.player->hasLiveSession()) {
+        tile.pendingPlay = PendingPlay::Main;
+        tile.player->stop();
+        return;
+    }
+    if (tile.mainPlayer != nullptr && tile.mainPlayer->hasLiveSession()) {
+        return;
+    }
+    tile.pendingPlay = PendingPlay::None;
+    playMain();
+}
+
+void MainWindow::onCameraSessionReleased(int cameraIndex)
+{
+    if (cameraIndex < 0 || cameraIndex >= tiles_.size() || cameraIndex >= cameras_.size()) {
+        return;
+    }
+    const PendingPlay pending = tiles_[cameraIndex].pendingPlay;
+    tiles_[cameraIndex].pendingPlay = PendingPlay::None;
+    const int epoch = layoutEpoch_;
+    if (pending == PendingPlay::Main) {
+        startExclusiveMain(cameraIndex, epoch);
+        return;
+    }
+    if (pending == PendingPlay::Sub) {
+        startExclusiveSub(cameraIndex, epoch);
+    }
+}
+
+void MainWindow::startStreamsForCurrentLayout()
+{
+    const int epoch = layoutEpoch_;
+
+    if (singleIndex_ < 0) {
+        for (int i = 0; i < tiles_.size(); ++i) {
+            raiseSubSurface(i);
+            startExclusiveSub(i, epoch);
         }
         return;
     }
 
-    for (int i = 0; i < tiles_.size(); ++i) {
-        if (i == singleIndex_) {
-            continue;
-        }
-        tiles_[i].player->stop();
-        tiles_[i].container->setVisible(false);
-        tiles_[i].toggleButton->setText(QStringLiteral("Single"));
-        if (tiles_[i].audioButton != nullptr) {
-            tiles_[i].audioButton->blockSignals(true);
-            tiles_[i].audioButton->setChecked(false);
-            tiles_[i].audioButton->setVisible(false);
-            tiles_[i].audioButton->blockSignals(false);
-        }
+    if (singleIndex_ >= tiles_.size() || singleIndex_ >= cameras_.size()) {
+        return;
     }
 
-    auto& tile = tiles_[singleIndex_];
-    tile.container->setVisible(true);
-    tile.toggleButton->setText(QStringLiteral("Back to Grid"));
-    if (tile.audioButton != nullptr) {
-        tile.audioButton->setVisible(true);
+    for (int i = 0; i < tiles_.size(); ++i) {
+        if (i == singleIndex_ || i >= cameras_.size()) {
+            continue;
+        }
+        raiseSubSurface(i);
+        startExclusiveSub(i, epoch);
     }
-    grid_->addWidget(tile.container, 0, 0, 2, 2);
-    tile.player->setAudioEnabled(tile.audioButton != nullptr && tile.audioButton->isChecked());
-    tile.player->play(cameras_[singleIndex_].streamUrl(StreamType::Main));
+
+    startExclusiveMain(singleIndex_, epoch);
 }

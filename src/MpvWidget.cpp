@@ -1,9 +1,13 @@
 #include "MpvWidget.h"
 
 #include <clocale>
+#include <cstring>
+
 #include <QDebug>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QRandomGenerator>
+#include <QShowEvent>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QTimer>
@@ -14,9 +18,14 @@
 namespace {
 constexpr int kReconnectBaseMs = 1000;
 constexpr int kReconnectMaxMs = 30000;
+constexpr int kReconnectRefusedMinMs = 4000;
 constexpr int kStreamResetMinIntervalMs = 8000;
-constexpr int kDtsJumpWindowMs = 2000;
-constexpr int kDtsJumpsBeforeReset = 3;
+constexpr int kKeyframeWaitFallbackMs = 8000;
+constexpr int kStartupDecodeQuietMs = 300;
+constexpr int kRtspTeardownMs = 800;
+// Reolink rejects a new DESCRIBE/PLAY while the previous TCP session is still
+// closing (avformat_open_input failed). Wait after mpv_terminate_destroy.
+constexpr int kRtspPostCloseSettleMs = 500;
 }
 
 MpvWidget::MpvWidget(QWidget* parent)
@@ -26,6 +35,9 @@ MpvWidget::MpvWidget(QWidget* parent)
     reconnectTimer_ = new QTimer(this);
     reconnectTimer_->setSingleShot(true);
     connect(reconnectTimer_, &QTimer::timeout, this, &MpvWidget::tryReconnect);
+    teardownTimer_ = new QTimer(this);
+    teardownTimer_->setSingleShot(true);
+    connect(teardownTimer_, &QTimer::timeout, this, &MpvWidget::onTeardownTimeout);
     initMpv();
 }
 
@@ -43,26 +55,39 @@ MpvWidget::~MpvWidget()
 {
     ++playbackEpoch_;
     cancelReconnect();
+    if (teardownTimer_ != nullptr) {
+        teardownTimer_->stop();
+    }
 
-    if (mpv_ != nullptr) {
+    if (mpv_ != nullptr && mpvInitialized_) {
         mpv_set_wakeup_callback(mpv_, nullptr, nullptr);
     }
 
     cleanupRenderContext();
     glContext_ = nullptr;
+    freeMpvHandle();
+}
 
-    if (mpv_ != nullptr) {
-        mpv_terminate_destroy(mpv_);
-        mpv_ = nullptr;
+void MpvWidget::freeMpvHandle()
+{
+    if (mpv_ == nullptr) {
+        mpvInitialized_ = false;
+        return;
     }
+    if (mpvInitialized_) {
+        mpv_terminate_destroy(mpv_);
+    } else {
+        mpv_destroy(mpv_);
+    }
+    mpv_ = nullptr;
     mpvInitialized_ = false;
 }
 
-void MpvWidget::destroyMpv()
+void MpvWidget::destroyMpv(bool resetTeardownState)
 {
     cancelReconnect();
 
-    if (mpv_ != nullptr) {
+    if (mpv_ != nullptr && mpvInitialized_) {
         mpv_set_wakeup_callback(mpv_, nullptr, nullptr);
     }
 
@@ -82,18 +107,31 @@ void MpvWidget::destroyMpv()
         doneCurrent();
     }
 
-    if (mpv_ != nullptr) {
-        mpv_terminate_destroy(mpv_);
-        mpv_ = nullptr;
-    }
-    mpvInitialized_ = false;
+    freeMpvHandle();
+    haveKeyframe_ = true;
+    sawKeyframe_ = true;
+    fileLoaded_ = false;
+    wantLoad_ = false;
+    loadfileActive_ = false;
+    inTryStart_ = false;
     processEventsQueued_.store(false);
+    if (resetTeardownState) {
+        waitingForTeardown_ = false;
+        teardownPhase_ = TeardownPhase::None;
+        if (teardownTimer_ != nullptr) {
+            teardownTimer_->stop();
+        }
+    }
 }
 
 bool MpvWidget::initMpv()
 {
     if (mpvInitialized_) {
         return true;
+    }
+    if (mpv_ != nullptr) {
+        // Leftover uninitialized handle — destroy before creating another.
+        freeMpvHandle();
     }
 
     std::setlocale(LC_NUMERIC, "C");
@@ -105,38 +143,52 @@ bool MpvWidget::initMpv()
 
     mpv_set_option_string(mpv_, "terminal", "no");
     mpv_set_option_string(mpv_, "msg-level", "all=warn");
+    mpv_set_option_string(mpv_, "osc", "no");
+    mpv_set_option_string(mpv_, "osd-level", "0");
+    mpv_set_option_string(mpv_, "input-default-bindings", "no");
+    mpv_set_option_string(mpv_, "input-vo-keyboard", "no");
+    mpv_set_option_string(mpv_, "input-cursor", "no");
     // Live RTSP: do not freeze on the last frame after disconnect.
     mpv_set_option_string(mpv_, "keep-open", "no");
     // Do not use profile=low-latency / video-latency-hacks: they set fflags=+nobuffer
     // and shrink decoder delay, which splits Reolink main-stream slices into fake
     // frames (h264 "top block unavailable" / "error while decoding MB 40 0").
-    mpv_set_option_string(mpv_, "untimed", "no");
+    // untimed=yes is safe without those hacks: show a complete frame as soon as
+    // it is decoded instead of waiting on Reolink's jumpy RTSP timestamps.
+    mpv_set_option_string(mpv_, "untimed", "yes");
     mpv_set_option_string(mpv_, "video-sync", "desync");
     // Reolink RTSP timestamps jump between independent bases; waiting on them stalls video.
     mpv_set_option_string(mpv_, "correct-pts", "no");
     mpv_set_option_string(mpv_, "interpolation", "no");
+    // Keep a short packet cache. cache=no + analyzeduration drops the PLAY IDR,
+    // so single/main stays corrupt until the next GOP (often ~5s on Reolink).
+    // Keep the window small so live delay cannot grow past a few hundred ms.
     mpv_set_option_string(mpv_, "cache", "yes");
-    mpv_set_option_string(mpv_, "cache-secs", "1");
+    mpv_set_option_string(mpv_, "cache-secs", "0.3");
     mpv_set_option_string(mpv_, "cache-pause", "no");
-    mpv_set_option_string(mpv_, "demuxer-max-bytes", "16777216");
-    mpv_set_option_string(mpv_, "demuxer-max-back-bytes", "8388608");
-    mpv_set_option_string(mpv_, "demuxer-lavf-analyzeduration", "1.0");
-    mpv_set_option_string(mpv_, "demuxer-lavf-probesize", "1048576");
+    mpv_set_option_string(mpv_, "cache-pause-initial", "no");
+    mpv_set_option_string(mpv_, "demuxer-readahead-secs", "0.2");
+    mpv_set_option_string(mpv_, "demuxer-max-bytes", "4194304");
+    mpv_set_option_string(mpv_, "demuxer-max-back-bytes", "1048576");
+    mpv_set_option_string(mpv_, "demuxer-lavf-analyzeduration", "0.5");
+    mpv_set_option_string(mpv_, "demuxer-lavf-probesize", "100000");
     mpv_set_option_string(mpv_, "rtsp-transport", "tcp");
     // Fail stalled TCP/RTSP sessions so END_FILE fires and reconnect can run.
     mpv_set_option_string(mpv_, "network-timeout", "10");
-    // Reolink timestamps can jump between independent bases on video (stream 0)
-    // and audio (stream 1). If lavf reorders/drops on DTS, H.264 slices of one
-    // frame are decoded as separate pictures ("top block unavailable", MB 40 0).
+    // Some Reolink models emit two independent DTS bases. Ignore DTS so lavf
+    // does not flush/split an access unit; do not use wallclock timestamps —
+    // they turn each H.264 slice into a fake frame.
     QByteArray lavfOpts =
         "stimeout=10000000,rw_timeout=10000000,"
-        "fflags=-nobuffer+igndts,reorder_queue_size=0";
+        "fflags=-nobuffer+igndts+genpts+discardcorrupt,reorder_queue_size=0";
     if (!audioEnabled_) {
         lavfOpts += ",allowed_media_types=video";
     }
     mpv_set_option_string(mpv_, "demuxer-lavf-o", lavfOpts.constData());
     mpv_set_option_string(mpv_, "audio", audioEnabled_ ? "auto" : "no");
     mpv_set_option_string(mpv_, "hwdec", "no");
+    // Stop ffmpeg/libplacebo from probing CUDA on every mpv_create (no GPU decode).
+    mpv_set_option_string(mpv_, "gpu-hwdec-interop", "no");
     // Frame-threaded H.264 + a mid-GOP RTSP join produces "top block unavailable" artifacts.
     mpv_set_option_string(mpv_, "vd-lavc-threads", "1");
     mpv_set_option_string(mpv_, "fbo-format", "rgba8");
@@ -144,13 +196,14 @@ bool MpvWidget::initMpv()
 
     if (mpv_initialize(mpv_) < 0) {
         qWarning() << "mpv_initialize failed";
-        mpv_terminate_destroy(mpv_);
-        mpv_ = nullptr;
+        // Failed initialize leaves the handle uninitialized: mpv_destroy only.
+        freeMpvHandle();
         return false;
     }
 
     mpv_request_log_messages(mpv_, "info");
     mpv_set_wakeup_callback(mpv_, &MpvWidget::onMpvWakeup, this);
+    mpv_observe_property(mpv_, 0, "video-frame-info/picture-type", MPV_FORMAT_STRING);
 
     mpvInitialized_ = true;
     return true;
@@ -177,36 +230,79 @@ void MpvWidget::initializeGL()
         }
     }
 
-    if (initMpv() && initRenderContext()) {
-        // Resize/reparent (grid ↔ single) recreates the GL context. Restarting RTSP
-        // here joins the bitstream mid-NAL and leaves a corrupt picture until the
-        // next IDR — which Reolink may not send for a long time.
-        // makeCurrent() inside beginPlayback/destroyMpv can reenter initializeGL;
-        // never loadfile from that nested call (it would open a second RTSP session).
-        if (!startingPlayback_ && !streamLoadIssued_) {
-            loadCurrentUrl();
+    // Hide/show (other camera in single view) recreates the QOpenGLWidget
+    // context. A still-playing mpv_handle must only get a new VO — loadfile
+    // here issues a second RTSP PLAY on the same demuxer (alternating bad cseq).
+    if (mpv_ != nullptr && mpvInitialized_) {
+        initRenderContext();
+    } else if (!intentionalStop_ && !currentUrl_.isEmpty() && wantLoad_) {
+        if (!initMpv() || !initRenderContext()) {
+            return;
         }
-    }
-}
-
-void MpvWidget::play(const QString& url)
-{
-    // Same target (playing or reconnecting): do not reset backoff or reload.
-    if (!url.isEmpty() && url == currentUrl_ && !intentionalStop_ && mpv_ != nullptr) {
+    } else {
         return;
     }
 
+    if (loadfileActive_) {
+        return;
+    }
+    tryStartStream();
+}
+
+bool MpvWidget::hasLiveSession() const
+{
+    if (waitingForTeardown_ || teardownPhase_ != TeardownPhase::None) {
+        return true;
+    }
+    if (intentionalStop_ || currentUrl_.isEmpty()) {
+        return false;
+    }
+    return mpv_ != nullptr || wantLoad_ || loadfileActive_ || streamLoadIssued_;
+}
+
+void MpvWidget::play(const QString& url, StartupHold hold)
+{
+    const bool switchingUrl = !currentUrl_.isEmpty() && currentUrl_ != url;
+    holdUntilClean_ = (hold == StartupHold::UntilCleanFrame) || switchingUrl;
+
+    // Same target with a live RTSP session: never loadfile again (hide/show,
+    // layout refresh). Only complete a first load that is still waiting for GL.
+    if (!url.isEmpty() && url == currentUrl_ && !intentionalStop_
+        && !waitingForTeardown_ && teardownPhase_ == TeardownPhase::None) {
+        if (loadfileActive_ || streamLoadIssued_) {
+            maybeReleaseStartupHold();
+            update();
+            return;
+        }
+        if (mpv_ != nullptr) {
+            tryStartStream();
+            maybeReleaseStartupHold();
+            update();
+            return;
+        }
+    }
+
+    const bool teardownInProgress =
+        waitingForTeardown_ || teardownPhase_ != TeardownPhase::None;
+    const bool needsTeardown = teardownInProgress || streamLoadIssued_ || loadfileActive_;
     intentionalStop_ = false;
     cancelReconnect();
     reconnectAttempt_ = 0;
     currentUrl_ = url;
     emitStatus(QStringLiteral("Connecting..."));
 
-    // Block initializeGL from loadfile on the stale instance. A hidden widget
-    // (arrow switch in single view) still has an old RTSP/RTP session; reusing it
-    // produces "RTP: bad cseq" and a broken picture.
     streamLoadIssued_ = true;
-    const int epoch = ++playbackEpoch_;
+    ++playbackEpoch_;
+    if (teardownInProgress) {
+        teardownDestroyOnly_ = false;
+        wantLoad_ = true;
+        return;
+    }
+    if (needsTeardown) {
+        requestTeardown(false);
+        return;
+    }
+    const int epoch = playbackEpoch_;
     QMetaObject::invokeMethod(
         this,
         [this, epoch]() {
@@ -218,11 +314,65 @@ void MpvWidget::play(const QString& url)
         Qt::QueuedConnection);
 }
 
+void MpvWidget::requestTeardown(bool destroyOnly)
+{
+    teardownDestroyOnly_ = destroyOnly;
+    waitingForTeardown_ = true;
+    wantLoad_ = !destroyOnly;
+    if (teardownPhase_ == TeardownPhase::Stopping
+        || teardownPhase_ == TeardownPhase::Settling) {
+        return;
+    }
+    teardownPhase_ = TeardownPhase::Stopping;
+    if (mpv_ != nullptr) {
+        const char* cmd[] = {"stop", nullptr};
+        mpv_command(mpv_, cmd);
+        teardownTimer_->start(kRtspTeardownMs);
+        return;
+    }
+    startPostCloseSettle();
+}
+
+void MpvWidget::startPostCloseSettle()
+{
+    teardownPhase_ = TeardownPhase::Settling;
+    waitingForTeardown_ = true;
+    if (mpv_ != nullptr) {
+        // Close the TCP/RTSP session, then wait for the camera to drop it.
+        destroyMpv(false);
+    }
+    teardownTimer_->start(kRtspPostCloseSettleMs);
+}
+
+void MpvWidget::onTeardownTimeout()
+{
+    if (teardownPhase_ == TeardownPhase::Stopping) {
+        startPostCloseSettle();
+        return;
+    }
+    if (teardownPhase_ != TeardownPhase::Settling) {
+        return;
+    }
+
+    teardownPhase_ = TeardownPhase::None;
+    waitingForTeardown_ = false;
+    if (teardownDestroyOnly_ || intentionalStop_ || currentUrl_.isEmpty()) {
+        emit teardownFinished();
+        return;
+    }
+    beginPlayback();
+}
+
 void MpvWidget::beginPlayback()
 {
     startingPlayback_ = true;
     streamLoadIssued_ = true;
-    destroyMpv();
+    wantLoad_ = false;
+    waitingForTeardown_ = false;
+    teardownPhase_ = TeardownPhase::None;
+    if (mpv_ != nullptr) {
+        destroyMpv(true);
+    }
 
     if (!initMpv()) {
         startingPlayback_ = false;
@@ -230,68 +380,120 @@ void MpvWidget::beginPlayback()
         return;
     }
 
-    if (context() == nullptr) {
-        startingPlayback_ = false;
-        streamLoadIssued_ = false;
-        update();
-        return;
-    }
-
-    makeCurrent();
-    const bool ok = initRenderContext();
-    if (ok && glContext_ == nullptr) {
-        glContext_ = context();
-        if (glContext_ != nullptr) {
-            connect(glContext_,
-                    &QOpenGLContext::aboutToBeDestroyed,
-                    this,
-                    &MpvWidget::onContextAboutToBeDestroyed,
-                    Qt::DirectConnection);
-        }
-    }
-    doneCurrent();
-
-    if (!ok) {
-        startingPlayback_ = false;
-        streamLoadIssued_ = false;
-        update();
-        return;
-    }
-
-    loadCurrentUrl();
-    applyAudioSetting();
     startingPlayback_ = false;
+    wantLoad_ = true;
+    tryStartStream();
+    update();
 }
 
 void MpvWidget::loadCurrentUrl()
 {
-    if (mpv_ == nullptr || currentUrl_.isEmpty() || intentionalStop_) {
+    if (mpv_ == nullptr || currentUrl_.isEmpty() || intentionalStop_ || loadfileActive_) {
         return;
     }
 
     streamLoadIssued_ = true;
+    resetKeyframeGate();
 
     const QByteArray utf8 = currentUrl_.toUtf8();
     const char* cmd[] = {"loadfile", utf8.constData(), "replace", nullptr};
     if (mpv_command(mpv_, cmd) < 0) {
         streamLoadIssued_ = false;
+        loadfileActive_ = false;
         qWarning() << "Failed to start stream:" << currentUrl_;
         emitStatus(QStringLiteral("Failed to start stream command"));
         scheduleReconnect(QStringLiteral("load failed"));
         return;
     }
+    loadfileActive_ = true;
     applyAudioSetting();
+}
+
+bool MpvWidget::glReady() const
+{
+    return context() != nullptr && defaultFramebufferObject() != 0 && width() >= 2 && height() >= 2;
+}
+
+void MpvWidget::tryStartStream()
+{
+    if (loadfileActive_ || !wantLoad_ || inTryStart_ || startingPlayback_ || waitingForTeardown_
+        || teardownPhase_ != TeardownPhase::None || mpv_ == nullptr || currentUrl_.isEmpty()
+        || intentionalStop_) {
+        return;
+    }
+    if (!glReady()) {
+        return;
+    }
+
+    inTryStart_ = true;
+    if (mpvRender_ == nullptr) {
+        makeCurrent();
+        const bool ok = initRenderContext();
+        if (ok && glContext_ == nullptr) {
+            glContext_ = context();
+            if (glContext_ != nullptr) {
+                connect(glContext_,
+                        &QOpenGLContext::aboutToBeDestroyed,
+                        this,
+                        &MpvWidget::onContextAboutToBeDestroyed,
+                        Qt::DirectConnection);
+            }
+        }
+        doneCurrent();
+        if (!ok) {
+            inTryStart_ = false;
+            return;
+        }
+    }
+
+    wantLoad_ = false;
+    loadCurrentUrl();
+    applyAudioSetting();
+    inTryStart_ = false;
+}
+
+void MpvWidget::resizeGL(int, int)
+{
+    if (!loadfileActive_) {
+        tryStartStream();
+    }
+}
+
+void MpvWidget::showEvent(QShowEvent* event)
+{
+    QOpenGLWidget::showEvent(event);
+    if (!loadfileActive_) {
+        tryStartStream();
+    }
+    maybeReleaseStartupHold();
+    update();
 }
 
 void MpvWidget::stop()
 {
     ++playbackEpoch_;
     intentionalStop_ = true;
+    waitingForTeardown_ = true;
     cancelReconnect();
     reconnectAttempt_ = 0;
     currentUrl_.clear();
     streamLoadIssued_ = false;
-    destroyMpv();
+    loadfileActive_ = false;
+    wantLoad_ = false;
+
+    if (teardownPhase_ != TeardownPhase::None) {
+        teardownDestroyOnly_ = true;
+        emitStatus(QStringLiteral("Stopped"));
+        return;
+    }
+    if (mpv_ == nullptr) {
+        waitingForTeardown_ = false;
+        emitStatus(QStringLiteral("Stopped"));
+        emit teardownFinished();
+        return;
+    }
+
+    requestTeardown(true);
     emitStatus(QStringLiteral("Stopped"));
 }
 
@@ -316,8 +518,9 @@ void MpvWidget::setAudioEnabled(bool enabled)
     }
     // RTSP SETUP with/without audio must be redone; toggling the mpv property is not enough.
     const QString url = currentUrl_;
+    const StartupHold hold = holdUntilClean_ ? StartupHold::UntilCleanFrame : StartupHold::None;
     currentUrl_.clear();
-    play(url);
+    play(url, hold);
 }
 
 void MpvWidget::cancelReconnect()
@@ -335,7 +538,15 @@ void MpvWidget::scheduleReconnect(const QString& reason)
     }
 
     reconnectPending_ = true;
-    const int delayMs = qMin(kReconnectMaxMs, kReconnectBaseMs * (1 << qMin(reconnectAttempt_, 5)));
+    int delayMs = qMin(kReconnectMaxMs, kReconnectBaseMs * (1 << qMin(reconnectAttempt_, 5)));
+    // Never-opened RTSP (connection refused): do not hammer the camera.
+    if (!fileLoaded_) {
+        delayMs = qMax(delayMs, kReconnectRefusedMinMs);
+    }
+    const int jitter = qMax(1, delayMs / 5);
+    delayMs = qBound(kReconnectBaseMs,
+                     delayMs - jitter + static_cast<int>(QRandomGenerator::global()->bounded(2 * jitter + 1)),
+                     kReconnectMaxMs);
     ++reconnectAttempt_;
 
     emitStatus(QStringLiteral("Reconnecting in %1s… (%2)")
@@ -352,7 +563,21 @@ void MpvWidget::tryReconnect()
     }
 
     emitStatus(QStringLiteral("Reconnecting…"));
-    beginPlayback();
+
+    // Connection never came up (refused / avformat_open_input): keep the mpv
+    // handle and issue loadfile again instead of a full RTSP teardown.
+    if (!fileLoaded_ && mpv_ != nullptr && !waitingForTeardown_
+        && teardownPhase_ == TeardownPhase::None) {
+        loadfileActive_ = false;
+        wantLoad_ = true;
+        loadCurrentUrl();
+        return;
+    }
+
+    const QString url = currentUrl_;
+    const StartupHold hold = holdUntilClean_ ? StartupHold::UntilCleanFrame : StartupHold::None;
+    currentUrl_.clear();
+    play(url, hold);
 }
 
 void MpvWidget::replayCurrentUrl()
@@ -361,8 +586,9 @@ void MpvWidget::replayCurrentUrl()
         return;
     }
     const QString url = currentUrl_;
+    const StartupHold hold = holdUntilClean_ ? StartupHold::UntilCleanFrame : StartupHold::None;
     currentUrl_.clear();
-    play(url);
+    play(url, hold);
 }
 
 void MpvWidget::noteUnstableStream(const QString& text)
@@ -374,22 +600,10 @@ void MpvWidget::noteUnstableStream(const QString& text)
         return;
     }
 
-    const bool dtsJump = text.contains(QStringLiteral("DTS discontinuity"), Qt::CaseInsensitive);
-    const bool badCseq = text.contains(QStringLiteral("bad cseq"), Qt::CaseInsensitive);
-    if (!dtsJump && !badCseq) {
+    // DTS jumps are normal on some Reolink models and must not restart RTSP.
+    // A real session desync is RTP "bad cseq".
+    if (!text.contains(QStringLiteral("bad cseq"), Qt::CaseInsensitive)) {
         return;
-    }
-
-    if (dtsJump) {
-        if (!dtsJumpWindow_.isValid() || dtsJumpWindow_.elapsed() > kDtsJumpWindowMs) {
-            dtsJumpCount_ = 0;
-            dtsJumpWindow_.restart();
-        }
-        ++dtsJumpCount_;
-        if (dtsJumpCount_ < kDtsJumpsBeforeReset) {
-            return;
-        }
-        dtsJumpCount_ = 0;
     }
 
     streamResetTimer_.restart();
@@ -480,9 +694,89 @@ void* MpvWidget::getProcAddress(void* ctx, const char* name)
     return reinterpret_cast<void*>(glContext->getProcAddress(QByteArray(name)));
 }
 
+void MpvWidget::resetKeyframeGate()
+{
+    haveKeyframe_ = !holdUntilClean_;
+    sawKeyframe_ = haveKeyframe_;
+    fileLoaded_ = false;
+    readySignaled_ = false;
+    lastStartupDecodeError_.invalidate();
+    keyframeWait_.restart();
+}
+
+void MpvWidget::notePictureType(const char* type)
+{
+    if (haveKeyframe_ || type == nullptr || type[0] == '\0') {
+        return;
+    }
+    // I / SI: first clean picture after a live RTSP join (often mid-GOP until IDR).
+    if (type[0] == 'I' || std::strcmp(type, "SI") == 0) {
+        sawKeyframe_ = true;
+        maybeReleaseStartupHold();
+    }
+}
+
+void MpvWidget::noteStartupDecodeError()
+{
+    if (haveKeyframe_ || !holdUntilClean_) {
+        return;
+    }
+    lastStartupDecodeError_.restart();
+}
+
+void MpvWidget::signalDisplayReady()
+{
+    haveKeyframe_ = true;
+    if (!readySignaled_) {
+        readySignaled_ = true;
+        emit playbackReady();
+    }
+    update();
+}
+
+void MpvWidget::maybeReleaseStartupHold()
+{
+    if (haveKeyframe_ || !holdUntilClean_) {
+        return;
+    }
+    const bool timedOut = keyframeWait_.isValid() && keyframeWait_.elapsed() >= kKeyframeWaitFallbackMs;
+    const bool quiet = !lastStartupDecodeError_.isValid()
+        || lastStartupDecodeError_.elapsed() >= kStartupDecodeQuietMs;
+    if (sawKeyframe_ && quiet) {
+        signalDisplayReady();
+        return;
+    }
+    if (timedOut) {
+        if (!readySignaled_) {
+            readySignaled_ = true;
+            emit playbackUnusable();
+        }
+    }
+}
+
+bool MpvWidget::isIgnorableGlLog(const QString& text) const
+{
+    return text.contains(QStringLiteral("after creating texture: OpenGL error"),
+                         Qt::CaseInsensitive);
+}
+
 void MpvWidget::paintGL()
 {
-    if (mpvRender_ == nullptr) {
+    if (!loadfileActive_) {
+        tryStartStream();
+    }
+
+    auto clearBlack = []() {
+        auto* gl = QOpenGLContext::currentContext();
+        if (gl != nullptr) {
+            auto* f = gl->functions();
+            f->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            f->glClear(GL_COLOR_BUFFER_BIT);
+        }
+    };
+
+    if (mpvRender_ == nullptr || !glReady()) {
+        clearBlack();
         return;
     }
 
@@ -499,6 +793,18 @@ void MpvWidget::paintGL()
         {MPV_RENDER_PARAM_INVALID, nullptr}
     };
     mpv_render_context_render(mpvRender_, params);
+
+    if (!haveKeyframe_ && mpv_ != nullptr) {
+        char* type = nullptr;
+        if (mpv_get_property(mpv_, "video-frame-info/picture-type", MPV_FORMAT_STRING, &type) >= 0) {
+            notePictureType(type);
+            mpv_free(type);
+        }
+        maybeReleaseStartupHold();
+    }
+    if (!haveKeyframe_) {
+        clearBlack();
+    }
 }
 
 void MpvWidget::emitStatus(const QString& status)
@@ -525,17 +831,33 @@ void MpvWidget::processEvents()
         }
 
         switch (event->event_id) {
+        case MPV_EVENT_PROPERTY_CHANGE: {
+            auto* prop = static_cast<mpv_event_property*>(event->data);
+            if (prop != nullptr && prop->name != nullptr
+                && std::strcmp(prop->name, "video-frame-info/picture-type") == 0
+                && prop->format == MPV_FORMAT_STRING && prop->data != nullptr) {
+                notePictureType(*static_cast<const char**>(prop->data));
+            }
+            break;
+        }
         case MPV_EVENT_START_FILE:
             emitStatus(QStringLiteral("Opening stream..."));
             break;
         case MPV_EVENT_FILE_LOADED:
             reconnectAttempt_ = 0;
-            dtsJumpCount_ = 0;
+            fileLoaded_ = true;
             cancelReconnect();
             emitStatus(QStringLiteral("Playing"));
+            maybeReleaseStartupHold();
             break;
         case MPV_EVENT_END_FILE: {
             auto* end = static_cast<mpv_event_end_file*>(event->data);
+            loadfileActive_ = false;
+            if (waitingForTeardown_ || teardownPhase_ == TeardownPhase::Stopping) {
+                teardownTimer_->stop();
+                teardownTimer_->start(0);
+                break;
+            }
             if (intentionalStop_ || currentUrl_.isEmpty()) {
                 break;
             }
@@ -568,9 +890,19 @@ void MpvWidget::processEvents()
             if (text.isEmpty()) {
                 break;
             }
-            if (text.contains(QStringLiteral("after creating texture: OpenGL error INVALID_ENUM"),
-                              Qt::CaseInsensitive)) {
+            if (isIgnorableGlLog(text)
+                || text.contains(QStringLiteral("DTS discontinuity"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("client removed during hook handling"),
+                                 Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("Immediate exit requested"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("libcuda"), Qt::CaseInsensitive)) {
                 break;
+            }
+            if (text.contains(QStringLiteral("h264:"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("error while decoding"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("top block unavailable"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("cabac decode"), Qt::CaseInsensitive)) {
+                noteStartupDecodeError();
             }
             noteUnstableStream(text);
             if (text.contains(QStringLiteral("bad cseq"), Qt::CaseInsensitive)) {
