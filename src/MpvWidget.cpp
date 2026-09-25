@@ -3,6 +3,7 @@
 #include <clocale>
 #include <cstring>
 
+#include <QCoreApplication>
 #include <QDebug>
 #include <QMetaObject>
 #include <QMouseEvent>
@@ -34,10 +35,14 @@ MpvWidget::MpvWidget(QWidget* parent)
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     reconnectTimer_ = new QTimer(this);
     reconnectTimer_->setSingleShot(true);
-    connect(reconnectTimer_, &QTimer::timeout, this, &MpvWidget::tryReconnect);
+    connect(reconnectTimer_, &QTimer::timeout, this, [this]() {
+        tryReconnect();
+    });
     teardownTimer_ = new QTimer(this);
     teardownTimer_->setSingleShot(true);
-    connect(teardownTimer_, &QTimer::timeout, this, &MpvWidget::onTeardownTimeout);
+    connect(teardownTimer_, &QTimer::timeout, this, [this]() {
+        onTeardownTimeout();
+    });
     initMpv();
 }
 
@@ -53,19 +58,21 @@ void MpvWidget::mousePressEvent(QMouseEvent* event)
 
 MpvWidget::~MpvWidget()
 {
+    shuttingDown_.store(true, std::memory_order_release);
     ++playbackEpoch_;
+    // ~QOpenGLWidget destroys the GL context after this body. A still-connected
+    // &MpvWidget::onContextAboutToBeDestroyed then asserts (vtable already gone).
+    unbindGlContext();
+    disconnectOwnedTimers();
     cancelReconnect();
-    if (teardownTimer_ != nullptr) {
-        teardownTimer_->stop();
-    }
 
     if (mpv_ != nullptr && mpvInitialized_) {
         mpv_set_wakeup_callback(mpv_, nullptr, nullptr);
     }
 
     cleanupRenderContext();
-    glContext_ = nullptr;
     freeMpvHandle();
+    QCoreApplication::removePostedEvents(this);
 }
 
 void MpvWidget::freeMpvHandle()
@@ -96,13 +103,7 @@ void MpvWidget::destroyMpv(bool resetTeardownState)
         makeCurrent();
     }
     cleanupRenderContext();
-    if (glContext_ != nullptr) {
-        disconnect(glContext_,
-                   &QOpenGLContext::aboutToBeDestroyed,
-                   this,
-                   &MpvWidget::onContextAboutToBeDestroyed);
-        glContext_ = nullptr;
-    }
+    unbindGlContext();
     if (hasGl) {
         doneCurrent();
     }
@@ -162,25 +163,27 @@ bool MpvWidget::initMpv()
     mpv_set_option_string(mpv_, "interpolation", "no");
     // Keep a short packet cache. cache=no + analyzeduration drops the PLAY IDR,
     // so single/main stays corrupt until the next GOP (often ~5s on Reolink).
-    // Keep the window small so live delay cannot grow past a few hundred ms.
+    // Probe must be long enough for Reolink DESCRIBE/SPS; a 0.7s window opened
+    // nothing. Do not keep a 3s live cache — that only adds delay on Wi-Fi main.
     mpv_set_option_string(mpv_, "cache", "yes");
-    mpv_set_option_string(mpv_, "cache-secs", "0.3");
+    mpv_set_option_string(mpv_, "cache-secs", "1.0");
     mpv_set_option_string(mpv_, "cache-pause", "no");
     mpv_set_option_string(mpv_, "cache-pause-initial", "no");
-    mpv_set_option_string(mpv_, "demuxer-readahead-secs", "0.2");
-    mpv_set_option_string(mpv_, "demuxer-max-bytes", "4194304");
+    mpv_set_option_string(mpv_, "demuxer-readahead-secs", "0.5");
+    mpv_set_option_string(mpv_, "demuxer-max-bytes", "8388608");
     mpv_set_option_string(mpv_, "demuxer-max-back-bytes", "1048576");
-    mpv_set_option_string(mpv_, "demuxer-lavf-analyzeduration", "0.5");
-    mpv_set_option_string(mpv_, "demuxer-lavf-probesize", "100000");
+    // Reolink GOP is often 4–5s; after TEARDOWN the next SPS/IDR can be later.
+    // 3s/2MB was not enough: "Could not find codec parameters / unspecified size".
+    mpv_set_option_string(mpv_, "demuxer-lavf-analyzeduration", "8.0");
+    mpv_set_option_string(mpv_, "demuxer-lavf-probesize", "8000000");
     mpv_set_option_string(mpv_, "rtsp-transport", "tcp");
     // Fail stalled TCP/RTSP sessions so END_FILE fires and reconnect can run.
-    mpv_set_option_string(mpv_, "network-timeout", "10");
-    // Some Reolink models emit two independent DTS bases. Ignore DTS so lavf
-    // does not flush/split an access unit; do not use wallclock timestamps —
-    // they turn each H.264 slice into a fake frame.
+    mpv_set_option_string(mpv_, "network-timeout", "15");
+    // Ignore broken DTS so lavf does not flush the decoder (that looks like
+    // mid-GOP corruption). Do not add genpts: it turns each H.264 slice into
+    // a fake frame (MB x 0 / top block unavailable).
     QByteArray lavfOpts =
-        "stimeout=10000000,rw_timeout=10000000,"
-        "fflags=-nobuffer+igndts+genpts+discardcorrupt,reorder_queue_size=0";
+        "stimeout=15000000,rw_timeout=15000000,fflags=+igndts";
     if (!audioEnabled_) {
         lavfOpts += ",allowed_media_types=video";
     }
@@ -214,20 +217,7 @@ void MpvWidget::initializeGL()
     QOpenGLContext* currentContext = context();
     if (currentContext != glContext_) {
         cleanupRenderContext();
-        if (glContext_ != nullptr) {
-            disconnect(glContext_,
-                       &QOpenGLContext::aboutToBeDestroyed,
-                       this,
-                       &MpvWidget::onContextAboutToBeDestroyed);
-        }
-        glContext_ = currentContext;
-        if (glContext_ != nullptr) {
-            connect(glContext_,
-                    &QOpenGLContext::aboutToBeDestroyed,
-                    this,
-                    &MpvWidget::onContextAboutToBeDestroyed,
-                    Qt::DirectConnection);
-        }
+        bindGlContext(currentContext);
     }
 
     // Hide/show (other camera in single view) recreates the QOpenGLWidget
@@ -265,15 +255,17 @@ void MpvWidget::play(const QString& url, StartupHold hold)
     const bool switchingUrl = !currentUrl_.isEmpty() && currentUrl_ != url;
     holdUntilClean_ = (hold == StartupHold::UntilCleanFrame) || switchingUrl;
 
-    // Same target with a live RTSP session: never loadfile again (hide/show,
-    // layout refresh). Only complete a first load that is still waiting for GL.
+    // Same URL: skip only when loadfile actually started. streamLoadIssued_
+    // alone is a pending start (hidden QOpenGLWidget often never reaches
+    // glReady) — treat that as "retry", otherwise grid play() no-ops forever.
     if (!url.isEmpty() && url == currentUrl_ && !intentionalStop_
         && !waitingForTeardown_ && teardownPhase_ == TeardownPhase::None) {
-        if (loadfileActive_ || streamLoadIssued_) {
+        if (loadfileActive_) {
             maybeReleaseStartupHold();
             update();
             return;
         }
+        wantLoad_ = true;
         if (mpv_ != nullptr) {
             tryStartStream();
             maybeReleaseStartupHold();
@@ -303,15 +295,18 @@ void MpvWidget::play(const QString& url, StartupHold hold)
         return;
     }
     const int epoch = playbackEpoch_;
-    QMetaObject::invokeMethod(
-        this,
-        [this, epoch]() {
-            if (epoch != playbackEpoch_ || intentionalStop_ || currentUrl_.isEmpty()) {
-                return;
-            }
-            beginPlayback();
-        },
-        Qt::QueuedConnection);
+    QTimer::singleShot(0, this, [this, epoch]() {
+        beginPlaybackIfCurrent(epoch);
+    });
+}
+
+void MpvWidget::beginPlaybackIfCurrent(int epoch)
+{
+    if (shuttingDown_.load(std::memory_order_acquire)
+        || epoch != playbackEpoch_ || intentionalStop_ || currentUrl_.isEmpty()) {
+        return;
+    }
+    beginPlayback();
 }
 
 void MpvWidget::requestTeardown(bool destroyOnly)
@@ -430,14 +425,7 @@ void MpvWidget::tryStartStream()
         makeCurrent();
         const bool ok = initRenderContext();
         if (ok && glContext_ == nullptr) {
-            glContext_ = context();
-            if (glContext_ != nullptr) {
-                connect(glContext_,
-                        &QOpenGLContext::aboutToBeDestroyed,
-                        this,
-                        &MpvWidget::onContextAboutToBeDestroyed,
-                        Qt::DirectConnection);
-            }
+            bindGlContext(context());
         }
         doneCurrent();
         if (!ok) {
@@ -607,7 +595,11 @@ void MpvWidget::noteUnstableStream(const QString& text)
     }
 
     streamResetTimer_.restart();
-    replayCurrentUrl();
+    QTimer::singleShot(0, this, [this]() {
+        if (!shuttingDown_.load(std::memory_order_acquire)) {
+            replayCurrentUrl();
+        }
+    });
 }
 
 bool MpvWidget::initRenderContext()
@@ -651,6 +643,46 @@ void MpvWidget::cleanupRenderContext()
     mpvRender_ = nullptr;
 }
 
+void MpvWidget::unbindGlContext()
+{
+    if (glContext_ == nullptr) {
+        return;
+    }
+    disconnect(glContext_, &QOpenGLContext::aboutToBeDestroyed, this, nullptr);
+    glContext_ = nullptr;
+}
+
+void MpvWidget::bindGlContext(QOpenGLContext* ctx)
+{
+    if (glContext_ == ctx) {
+        return;
+    }
+    unbindGlContext();
+    glContext_ = ctx;
+    if (glContext_ == nullptr) {
+        return;
+    }
+    // Lambda (QObject context), not &MpvWidget::… — ~QOpenGLWidget must not
+    // invoke a MpvWidget PMF after this destructor has already run.
+    connect(glContext_, &QOpenGLContext::aboutToBeDestroyed, this, [this]() {
+        if (!shuttingDown_.load(std::memory_order_acquire)) {
+            onContextAboutToBeDestroyed();
+        }
+    }, Qt::DirectConnection);
+}
+
+void MpvWidget::disconnectOwnedTimers()
+{
+    if (reconnectTimer_ != nullptr) {
+        reconnectTimer_->stop();
+        disconnect(reconnectTimer_, nullptr, this, nullptr);
+    }
+    if (teardownTimer_ != nullptr) {
+        teardownTimer_->stop();
+        disconnect(teardownTimer_, nullptr, this, nullptr);
+    }
+}
+
 void MpvWidget::onContextAboutToBeDestroyed()
 {
     // Screen/hotplug can recreate QOpenGLWidget context; force libmpv context rebuild.
@@ -661,13 +693,21 @@ void MpvWidget::onContextAboutToBeDestroyed()
 void MpvWidget::onUpdate(void* ctx)
 {
     auto* self = static_cast<MpvWidget*>(ctx);
-    QMetaObject::invokeMethod(self, "update", Qt::QueuedConnection);
+    if (self == nullptr || self->shuttingDown_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Queue on QObject, not MpvWidget: a MpvWidget-typed invoke asserts after ~MpvWidget().
+    QMetaObject::invokeMethod(static_cast<QObject*>(self), [self]() {
+        if (!self->shuttingDown_.load(std::memory_order_acquire)) {
+            self->update();
+        }
+    }, Qt::QueuedConnection);
 }
 
 void MpvWidget::onMpvWakeup(void* ctx)
 {
     auto* self = static_cast<MpvWidget*>(ctx);
-    if (self == nullptr) {
+    if (self == nullptr || self->shuttingDown_.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -676,17 +716,19 @@ void MpvWidget::onMpvWakeup(void* ctx)
         return;
     }
 
-    QMetaObject::invokeMethod(
-        self,
-        [self]() {
+    QMetaObject::invokeMethod(static_cast<QObject*>(self), [self]() {
+        if (!self->shuttingDown_.load(std::memory_order_acquire)) {
             self->processEvents();
-        },
-        Qt::QueuedConnection);
+        }
+    }, Qt::QueuedConnection);
 }
 
 void* MpvWidget::getProcAddress(void* ctx, const char* name)
 {
     auto* self = static_cast<MpvWidget*>(ctx);
+    if (self == nullptr || self->shuttingDown_.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
     auto* glContext = self->context();
     if (glContext == nullptr) {
         return nullptr;
@@ -701,7 +743,8 @@ void MpvWidget::resetKeyframeGate()
     fileLoaded_ = false;
     readySignaled_ = false;
     lastStartupDecodeError_.invalidate();
-    keyframeWait_.restart();
+    // Started on FILE_LOADED: the RTSP probe can take as long as the fallback.
+    keyframeWait_.invalidate();
 }
 
 void MpvWidget::notePictureType(const char* type)
@@ -820,12 +863,13 @@ void MpvWidget::processEvents()
 {
     processEventsQueued_.store(false);
 
-    if (mpv_ == nullptr) {
+    if (shuttingDown_.load(std::memory_order_acquire) || mpv_ == nullptr) {
         return;
     }
 
-    while (true) {
-        mpv_event* event = mpv_wait_event(mpv_, 0.0);
+    mpv_handle* const handle = mpv_;
+    while (mpv_ == handle && !shuttingDown_.load(std::memory_order_acquire)) {
+        mpv_event* event = mpv_wait_event(handle, 0.0);
         if (event == nullptr || event->event_id == MPV_EVENT_NONE) {
             break;
         }
@@ -846,6 +890,7 @@ void MpvWidget::processEvents()
         case MPV_EVENT_FILE_LOADED:
             reconnectAttempt_ = 0;
             fileLoaded_ = true;
+            keyframeWait_.restart();
             cancelReconnect();
             emitStatus(QStringLiteral("Playing"));
             maybeReleaseStartupHold();
@@ -905,6 +950,11 @@ void MpvWidget::processEvents()
                 noteStartupDecodeError();
             }
             noteUnstableStream(text);
+            if (text.contains(QStringLiteral("unspecified size"), Qt::CaseInsensitive)
+                || text.contains(QStringLiteral("Could not find codec parameters"),
+                                 Qt::CaseInsensitive)) {
+                scheduleReconnect(QStringLiteral("rtsp probe failed"));
+            }
             if (text.contains(QStringLiteral("bad cseq"), Qt::CaseInsensitive)) {
                 break;
             }

@@ -574,6 +574,7 @@ void MainWindow::startExclusiveMain(int cameraIndex, int epoch)
         if (current.mainPlayer == nullptr) {
             return;
         }
+        // Keep sub on top until main has a clean I-frame (playbackReady).
         raiseSubSurface(cameraIndex);
         current.mainPlayer->lower();
         current.player->raise();
@@ -583,11 +584,8 @@ void MainWindow::startExclusiveMain(int cameraIndex, int epoch)
         current.mainPlayer->update();
     };
 
-    if (tile.player->hasLiveSession()) {
-        tile.pendingPlay = PendingPlay::Main;
-        tile.player->stop();
-        return;
-    }
+    // Keep the sub session running until main is ready so the user does not
+    // stare at a stopped widget while the first main GOP is corrupt.
     if (tile.mainPlayer != nullptr && tile.mainPlayer->hasLiveSession()) {
         return;
     }
@@ -604,11 +602,16 @@ void MainWindow::onCameraSessionReleased(int cameraIndex)
     tiles_[cameraIndex].pendingPlay = PendingPlay::None;
     const int epoch = layoutEpoch_;
     if (pending == PendingPlay::Main) {
-        startExclusiveMain(cameraIndex, epoch);
+        if (singleIndex_ == cameraIndex) {
+            startExclusiveMain(cameraIndex, epoch);
+        }
         return;
     }
     if (pending == PendingPlay::Sub) {
-        startExclusiveSub(cameraIndex, epoch);
+        const bool tileVisible = (singleIndex_ < 0 || singleIndex_ == cameraIndex);
+        if (tileVisible) {
+            startExclusiveSub(cameraIndex, epoch);
+        }
     }
 }
 
@@ -618,7 +621,6 @@ void MainWindow::startStreamsForCurrentLayout()
 
     if (singleIndex_ < 0) {
         for (int i = 0; i < tiles_.size(); ++i) {
-            raiseSubSurface(i);
             startExclusiveSub(i, epoch);
         }
         return;
@@ -628,12 +630,14 @@ void MainWindow::startStreamsForCurrentLayout()
         return;
     }
 
+    // Leave other tiles' sub sessions running. Stopping them forced a full
+    // RTSP reopen on grid return; Reolink often has no SPS yet → black tiles
+    // ("unspecified size"). Hidden widgets only lose the GL context, not RTSP.
     for (int i = 0; i < tiles_.size(); ++i) {
         if (i == singleIndex_ || i >= cameras_.size()) {
             continue;
         }
-        raiseSubSurface(i);
-        startExclusiveSub(i, epoch);
+        stopMainPlayer(i);
     }
 
     startExclusiveMain(singleIndex_, epoch);

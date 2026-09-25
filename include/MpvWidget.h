@@ -62,9 +62,13 @@ private:
     void onTeardownTimeout();
     void applyAudioSetting();
     void processEvents();
+    void beginPlaybackIfCurrent(int epoch);
     void emitStatus(const QString& status);
     bool initRenderContext();
     void cleanupRenderContext();
+    void bindGlContext(QOpenGLContext* ctx);
+    void unbindGlContext();
+    void disconnectOwnedTimers();
     void onContextAboutToBeDestroyed();
     void scheduleReconnect(const QString& reason);
     void cancelReconnect();
@@ -111,4 +115,5 @@ private:
     QElapsedTimer lastStartupDecodeError_;
     QOpenGLContext* glContext_ = nullptr;
     std::atomic_bool processEventsQueued_ = false;
+    std::atomic_bool shuttingDown_ = false;
 };
