@@ -584,9 +584,8 @@ void MainWindow::startExclusiveMain(int cameraIndex, int epoch)
         current.mainPlayer->update();
     };
 
-    // Keep the sub session running until main is ready so the user does not
-    // stare at a stopped widget while the first main GOP is corrupt.
-    if (tile.mainPlayer != nullptr && tile.mainPlayer->hasLiveSession()) {
+    // A stopping player must be restarted: play() waits for its teardown.
+    if (tile.mainPlayer->isPlaying(url)) {
         return;
     }
     tile.pendingPlay = PendingPlay::None;
@@ -600,18 +599,12 @@ void MainWindow::onCameraSessionReleased(int cameraIndex)
     }
     const PendingPlay pending = tiles_[cameraIndex].pendingPlay;
     tiles_[cameraIndex].pendingPlay = PendingPlay::None;
-    const int epoch = layoutEpoch_;
-    if (pending == PendingPlay::Main) {
-        if (singleIndex_ == cameraIndex) {
-            startExclusiveMain(cameraIndex, epoch);
-        }
+    if (pending != PendingPlay::Sub) {
         return;
     }
-    if (pending == PendingPlay::Sub) {
-        const bool tileVisible = (singleIndex_ < 0 || singleIndex_ == cameraIndex);
-        if (tileVisible) {
-            startExclusiveSub(cameraIndex, epoch);
-        }
+    const bool tileVisible = (singleIndex_ < 0 || singleIndex_ == cameraIndex);
+    if (tileVisible) {
+        startExclusiveSub(cameraIndex, layoutEpoch_);
     }
 }
 

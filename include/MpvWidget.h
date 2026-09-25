@@ -30,6 +30,7 @@ public:
     void stop();
     void setAudioEnabled(bool enabled);
     bool hasLiveSession() const;
+    bool isPlaying(const QString& url) const;
 
 signals:
     void statusChanged(const QString& status);
@@ -70,6 +71,7 @@ private:
     void unbindGlContext();
     void disconnectOwnedTimers();
     void onContextAboutToBeDestroyed();
+    void requestRender();
     void scheduleReconnect(const QString& reason);
     void cancelReconnect();
     void tryReconnect();

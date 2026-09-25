@@ -21,8 +21,7 @@ public:
 private:
     enum class PendingPlay {
         None,
-        Sub,
-        Main
+        Sub
     };
 
     struct Tile {

@@ -12,6 +12,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QTimer>
+#include <QWindow>
 
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
@@ -70,7 +71,9 @@ MpvWidget::~MpvWidget()
         mpv_set_wakeup_callback(mpv_, nullptr, nullptr);
     }
 
+    makeCurrent();
     cleanupRenderContext();
+    doneCurrent();
     freeMpvHandle();
     QCoreApplication::removePostedEvents(this);
 }
@@ -248,6 +251,11 @@ bool MpvWidget::hasLiveSession() const
         return false;
     }
     return mpv_ != nullptr || wantLoad_ || loadfileActive_ || streamLoadIssued_;
+}
+
+bool MpvWidget::isPlaying(const QString& url) const
+{
+    return !intentionalStop_ && currentUrl_ == url && hasLiveSession();
 }
 
 void MpvWidget::play(const QString& url, StartupHold hold)
@@ -558,7 +566,7 @@ void MpvWidget::tryReconnect()
         && teardownPhase_ == TeardownPhase::None) {
         loadfileActive_ = false;
         wantLoad_ = true;
-        loadCurrentUrl();
+        tryStartStream();
         return;
     }
 
@@ -686,8 +694,38 @@ void MpvWidget::disconnectOwnedTimers()
 void MpvWidget::onContextAboutToBeDestroyed()
 {
     // Screen/hotplug can recreate QOpenGLWidget context; force libmpv context rebuild.
+    // mpv_render_context_free() requires its own GL context to be current.
+    makeCurrent();
     cleanupRenderContext();
+    doneCurrent();
     glContext_ = nullptr;
+}
+
+void MpvWidget::requestRender()
+{
+    // Qt drops update() for hidden widgets and unexposed windows (minimized,
+    // or occluded on Wayland); mpv then waits for every frame until its
+    // render timeout and falls behind live.
+    const QWindow* handle = window()->windowHandle();
+    if (isVisible() && handle != nullptr && handle->isExposed()) {
+        update();
+        return;
+    }
+    if (mpvRender_ == nullptr || context() == nullptr) {
+        return;
+    }
+    makeCurrent();
+    const qreal dpr = devicePixelRatioF();
+    mpv_opengl_fbo fbo{static_cast<int>(defaultFramebufferObject()),
+                       static_cast<int>(width() * dpr), static_cast<int>(height() * dpr), 0};
+    int skip = 1;
+    mpv_render_param params[] = {
+        {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
+        {MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
+        {MPV_RENDER_PARAM_INVALID, nullptr}
+    };
+    mpv_render_context_render(mpvRender_, params);
+    doneCurrent();
 }
 
 void MpvWidget::onUpdate(void* ctx)
@@ -699,7 +737,7 @@ void MpvWidget::onUpdate(void* ctx)
     // Queue on QObject, not MpvWidget: a MpvWidget-typed invoke asserts after ~MpvWidget().
     QMetaObject::invokeMethod(static_cast<QObject*>(self), [self]() {
         if (!self->shuttingDown_.load(std::memory_order_acquire)) {
-            self->update();
+            self->requestRender();
         }
     }, Qt::QueuedConnection);
 }
