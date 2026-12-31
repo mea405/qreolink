@@ -12,6 +12,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QTimer>
+#include <QUrl>
 #include <QWindow>
 
 #include <mpv/client.h>
@@ -28,6 +29,11 @@ constexpr int kRtspTeardownMs = 800;
 // Reolink rejects a new DESCRIBE/PLAY while the previous TCP session is still
 // closing (avformat_open_input failed). Wait after mpv_terminate_destroy.
 constexpr int kRtspPostCloseSettleMs = 500;
+// mpv applies no network timeout to RTSP, so a connection that stays open
+// without delivering data never produces END_FILE. Watch for frames instead.
+constexpr int kWatchdogIntervalMs = 2000;
+constexpr int kStreamOpenTimeoutMs = 40000;
+constexpr int kStreamStallTimeoutMs = 20000;
 }
 
 MpvWidget::MpvWidget(QWidget* parent)
@@ -44,6 +50,12 @@ MpvWidget::MpvWidget(QWidget* parent)
     connect(teardownTimer_, &QTimer::timeout, this, [this]() {
         onTeardownTimeout();
     });
+    watchdogTimer_ = new QTimer(this);
+    connect(watchdogTimer_, &QTimer::timeout, this, [this]() {
+        checkStreamProgress();
+    });
+    streamProgress_.start();
+    watchdogTimer_->start(kWatchdogIntervalMs);
     initMpv();
 }
 
@@ -180,7 +192,7 @@ bool MpvWidget::initMpv()
     mpv_set_option_string(mpv_, "demuxer-lavf-analyzeduration", "8.0");
     mpv_set_option_string(mpv_, "demuxer-lavf-probesize", "8000000");
     mpv_set_option_string(mpv_, "rtsp-transport", "tcp");
-    // Fail stalled TCP/RTSP sessions so END_FILE fires and reconnect can run.
+    // Ignored by mpv for RTSP; stalled streams are caught by checkStreamProgress().
     mpv_set_option_string(mpv_, "network-timeout", "15");
     // Ignore broken DTS so lavf does not flush the decoder (that looks like
     // mid-GOP corruption). Do not add genpts: it turns each H.264 slice into
@@ -522,6 +534,7 @@ void MpvWidget::setAudioEnabled(bool enabled)
 void MpvWidget::cancelReconnect()
 {
     reconnectPending_ = false;
+    watchdogReconnect_ = false;
     if (reconnectTimer_ != nullptr) {
         reconnectTimer_->stop();
     }
@@ -554,6 +567,8 @@ void MpvWidget::scheduleReconnect(const QString& reason)
 void MpvWidget::tryReconnect()
 {
     reconnectPending_ = false;
+    const bool fromWatchdog = watchdogReconnect_;
+    watchdogReconnect_ = false;
     if (intentionalStop_ || currentUrl_.isEmpty()) {
         return;
     }
@@ -562,7 +577,8 @@ void MpvWidget::tryReconnect()
 
     // Connection never came up (refused / avformat_open_input): keep the mpv
     // handle and issue loadfile again instead of a full RTSP teardown.
-    if (!fileLoaded_ && mpv_ != nullptr && !waitingForTeardown_
+    // A stalled load is still active, so it needs the full teardown below.
+    if (!fromWatchdog && !fileLoaded_ && mpv_ != nullptr && !waitingForTeardown_
         && teardownPhase_ == TeardownPhase::None) {
         loadfileActive_ = false;
         wantLoad_ = true;
@@ -572,8 +588,62 @@ void MpvWidget::tryReconnect()
 
     const QString url = currentUrl_;
     const StartupHold hold = holdUntilClean_ ? StartupHold::UntilCleanFrame : StartupHold::None;
+    const int attempts = reconnectAttempt_;
     currentUrl_.clear();
     play(url, hold);
+    if (fromWatchdog) {
+        // Keep the backoff growing while the camera keeps stalling.
+        reconnectAttempt_ = attempts;
+    }
+}
+
+void MpvWidget::noteFrameProgress()
+{
+    if (mpvRender_ == nullptr || !fileLoaded_) {
+        return;
+    }
+    mpv_render_frame_info info{};
+    if (mpv_render_context_get_info(mpvRender_, {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info}) < 0) {
+        return;
+    }
+    // Redraws of the same picture (resize, expose) do not mean the stream is alive.
+    const bool newFrame = (info.flags & MPV_RENDER_FRAME_INFO_PRESENT)
+        && !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
+    if (newFrame) {
+        streamProgress_.restart();
+    }
+}
+
+void MpvWidget::checkStreamProgress()
+{
+    const bool idle = intentionalStop_ || currentUrl_.isEmpty() || reconnectPending_
+        || startingPlayback_ || waitingForTeardown_ || teardownPhase_ != TeardownPhase::None;
+    // wantLoad_ means the start is waiting for a GL surface, e.g. in a hidden
+    // tile. Restarting would not help there.
+    if (idle || (wantLoad_ && !loadfileActive_)) {
+        streamProgress_.restart();
+        return;
+    }
+
+    const bool opening = loadfileActive_ && !fileLoaded_;
+    const qint64 elapsedMs = streamProgress_.elapsed();
+    if (elapsedMs < (opening ? kStreamOpenTimeoutMs : kStreamStallTimeoutMs)) {
+        return;
+    }
+
+    QString reason = QStringLiteral("no video frames");
+    if (opening) {
+        reason = QStringLiteral("stream open timeout");
+    } else if (!loadfileActive_) {
+        reason = QStringLiteral("stream not running");
+    }
+    const QUrl url(currentUrl_);
+    qWarning().noquote() << QStringLiteral("Stream watchdog: %1%2: %3 for %4s, reconnecting")
+                                .arg(url.host(), url.path(), reason)
+                                .arg(elapsedMs / 1000);
+    streamProgress_.restart();
+    scheduleReconnect(reason);
+    watchdogReconnect_ = reconnectPending_;
 }
 
 void MpvWidget::replayCurrentUrl()
@@ -689,6 +759,10 @@ void MpvWidget::disconnectOwnedTimers()
         teardownTimer_->stop();
         disconnect(teardownTimer_, nullptr, this, nullptr);
     }
+    if (watchdogTimer_ != nullptr) {
+        watchdogTimer_->stop();
+        disconnect(watchdogTimer_, nullptr, this, nullptr);
+    }
 }
 
 void MpvWidget::onContextAboutToBeDestroyed()
@@ -703,6 +777,8 @@ void MpvWidget::onContextAboutToBeDestroyed()
 
 void MpvWidget::requestRender()
 {
+    noteFrameProgress();
+
     // Qt drops update() for hidden widgets and unexposed windows (minimized,
     // or occluded on Wayland); mpv then waits for every frame until its
     // render timeout and falls behind live.
@@ -783,6 +859,7 @@ void MpvWidget::resetKeyframeGate()
     lastStartupDecodeError_.invalidate();
     // Started on FILE_LOADED: the RTSP probe can take as long as the fallback.
     keyframeWait_.invalidate();
+    streamProgress_.restart();
 }
 
 void MpvWidget::notePictureType(const char* type)
@@ -860,6 +937,8 @@ void MpvWidget::paintGL()
         clearBlack();
         return;
     }
+    // A repaint may consume the frame before the queued requestRender() runs.
+    noteFrameProgress();
 
     const qreal dpr = devicePixelRatioF();
     mpv_opengl_fbo fbo;
@@ -929,6 +1008,7 @@ void MpvWidget::processEvents()
             reconnectAttempt_ = 0;
             fileLoaded_ = true;
             keyframeWait_.restart();
+            streamProgress_.restart();
             cancelReconnect();
             emitStatus(QStringLiteral("Playing"));
             maybeReleaseStartupHold();

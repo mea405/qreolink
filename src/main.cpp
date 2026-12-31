@@ -1,3 +1,4 @@
+#include "AppVersion.h"
 #include "MainWindow.h"
 
 #include <clocale>
@@ -21,6 +22,7 @@ int main(int argc, char* argv[])
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("qreolink"));
+    app.setApplicationVersion(QStringLiteral(QREOLINK_VERSION));
     app.setDesktopFileName(QStringLiteral("qreolink"));
     QLocale::setDefault(QLocale::c());
     std::setlocale(LC_NUMERIC, "C");

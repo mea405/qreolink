@@ -75,6 +75,8 @@ private:
     void scheduleReconnect(const QString& reason);
     void cancelReconnect();
     void tryReconnect();
+    void noteFrameProgress();
+    void checkStreamProgress();
     void noteUnstableStream(const QString& text);
     void replayCurrentUrl();
     void resetKeyframeGate();
@@ -103,6 +105,7 @@ private:
     TeardownPhase teardownPhase_ = TeardownPhase::None;
     bool audioEnabled_ = false;
     bool reconnectPending_ = false;
+    bool watchdogReconnect_ = false;
     bool haveKeyframe_ = true;
     bool sawKeyframe_ = true;
     bool fileLoaded_ = false;
@@ -112,6 +115,8 @@ private:
     int playbackEpoch_ = 0;
     QTimer* reconnectTimer_ = nullptr;
     QTimer* teardownTimer_ = nullptr;
+    QTimer* watchdogTimer_ = nullptr;
+    QElapsedTimer streamProgress_;
     QElapsedTimer streamResetTimer_;
     QElapsedTimer keyframeWait_;
     QElapsedTimer lastStartupDecodeError_;

@@ -4,6 +4,7 @@
 #include "ReolinkCgiClient.h"
 
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -26,7 +27,7 @@ MainWindow::MainWindow(QWidget* parent)
     , cameras_(loadCameras())
     , cgiClient_(new ReolinkCgiClient(this))
 {
-    setWindowTitle(QStringLiteral("qreolink"));
+    setWindowTitle(QStringLiteral("qreolink %1").arg(QCoreApplication::applicationVersion()));
     resize(1400, 900);
     buildUi();
     connect(cgiClient_, &ReolinkCgiClient::finished, this,

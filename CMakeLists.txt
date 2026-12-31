@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(qreolink LANGUAGES CXX)
+project(qreolink VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,9 +71,22 @@ qt_add_executable(qreolink
     src/ReolinkCgiClient.cpp
 )
 
+set(APP_VERSION_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_custom_target(app_version
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${APP_VERSION_DIR}/AppVersion.h"
+        "-DAPP_VERSION=${PROJECT_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AppVersion.cmake"
+    BYPRODUCTS "${APP_VERSION_DIR}/AppVersion.h"
+    VERBATIM
+)
+add_dependencies(qreolink app_version)
+
 target_include_directories(qreolink PRIVATE
     include
     "${MPV_INCLUDE_DIR}"
+    "${APP_VERSION_DIR}"
 )
 
 target_link_libraries(qreolink PRIVATE
@@ -97,7 +110,7 @@ set(CPACK_PACKAGE_NAME "qreolink")
 set(CPACK_PACKAGE_VENDOR "qreolink")
 set(CPACK_PACKAGE_CONTACT "qreolink@localhost")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Qt + libmpv viewer for Reolink RTSP cameras")
-set(CPACK_PACKAGE_VERSION "0.1.0")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://example.com/qreolink")
 
